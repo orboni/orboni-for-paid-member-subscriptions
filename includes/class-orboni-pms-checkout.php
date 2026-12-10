@@ -135,7 +135,16 @@ class Orboni_PMS_Checkout
         $subscription = self::target_subscription($location);
         if ($subscription > 0) {
             foreach (Orboni_PMS_Payments::subscription_payments($subscription, 0, true) as $earlier) {
-                $why = self::attempt_refusal($earlier);
+                $picked = [];
+                $why = self::attempt_refusal($earlier, $picked);
+                if ($why === 'picking') {
+                    // The way back to the page with a coin chosen on it: the payment's "Pay with crypto" link, which opens
+                    // it again, for its current page; the page itself for an older one.
+                    $back = Orboni_PMS_Plugin::back_to($earlier, $picked);
+                    pms_errors()->add('payment_gateway', esc_html(self::refusal($why)).' <a class="orboni-pms-back" href="'.esc_url($back !== '' ? $back : Orboni_PMS_Plugin::return_url($earlier, 'pay')).'">'.esc_html__('Go back to the payment page', 'orboni-for-paid-member-subscriptions').'</a>');
+
+                    return;
+                }
                 if ($why !== '') {
                     self::error($why);
 
@@ -231,19 +240,34 @@ class Orboni_PMS_Checkout
      * (money that arrived since it was last read counts, and a payment found
      * paid is recorded), then its record ({@see record_refusal()}); a page
      * that cannot be read refuses it as "checking", and an open page with a
-     * coin chosen on it as "picking".
+     * coin chosen on it as "picking" (that page in `$picked`).
+     *
+     * @param  array<string, mixed>  $picked
      */
-    private static function attempt_refusal($payment_id)
+    private static function attempt_refusal($payment_id, &$picked = [])
     {
-        $pages = Orboni_PMS_Payments::read_open($payment_id);
+        $busy = [];
+        $pages = Orboni_PMS_Payments::read_open($payment_id, $busy);
         Orboni_PMS_Payments::fresh($payment_id);
         $why = self::record_refusal($payment_id);
-        if ($why !== '' || $pages === null) {
-            return $why !== '' ? $why : 'checking';
+        if ($why !== '') {
+            return $why;
+        }
+        foreach ($busy as $session) {
+            // Read while another request records it: on its way only for a page that pays the payment as it is now,
+            // never for one paid short.
+            if (self::money_moving($session)) {
+                return self::arrived($payment_id, $session, 'again');
+            }
+        }
+        if ($pages === null) {
+            return 'checking';
         }
         foreach ($pages as $session) {
             if (($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid' && (int) ($session['expires_at'] ?? 0) > time()
                 && ! empty($session['payment']) && Orboni_PMS_Payments::belongs($payment_id, $session)) {
+                $picked = $session;
+
                 return 'picking';
             }
         }
@@ -607,10 +631,30 @@ class Orboni_PMS_Checkout
                 return self::refused('settle');
             }
 
-            return self::refused(($session['payment_status'] ?? '') === 'held' ? 'held' : 'moving');
+            return self::refused(self::arrived($payment_id, $session, 'moving'));
         }
 
         return self::session_url($payment_id, new Orboni_PMS_Api($key), $amount, $currency, is_array($session) ? $session : null, $mode, $limited);
+    }
+
+    /**
+     * What to tell the member of money on the payment's page that has not
+     * completed it (yet), as read just now: for a page paid in full, `$moving`
+     * when it pays the payment as it is now (still being recorded, by another
+     * request that holds the subscription or after a step that failed),
+     * `settle` when it does not; `held` for money held for the site's review;
+     * `$moving` for anything else on its way.
+     *
+     * @param  array<string, mixed>  $session
+     * @param  string  $moving  the code for money on its way: `moving`, or `again` on a form
+     */
+    public static function arrived($payment_id, array $session, $moving)
+    {
+        if (($session['status'] ?? '') === 'complete' && ($session['payment_status'] ?? '') === 'paid') {
+            return Orboni_PMS_Payments::covered($payment_id, $session) ? $moving : 'settle';
+        }
+
+        return ($session['payment_status'] ?? '') === 'held' ? 'held' : $moving;
     }
 
     /**

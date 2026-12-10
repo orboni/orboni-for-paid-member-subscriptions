@@ -215,7 +215,10 @@ class Orboni_PMS_Admin
                 implode('; ', $pages)
             )).'</p>';
         }
-        echo '<p class="cozmoslabs-description">'.esc_html__('What happened to it is in its Payment Logs below.', 'orboni-for-paid-member-subscriptions').'</p></div>';
+        echo '<p class="cozmoslabs-description">'.esc_html__('What happened to it is in its Payment Logs below.', 'orboni-for-paid-member-subscriptions').'</p>';
+        // The payment's step as this screen shows it, and when it was reached ("<payment>|<step>|<when>"): a save of a
+        // screen opened before the payment was recorded, or before its latest reversal, is told apart.
+        echo '<input type="hidden" name="'.esc_attr(Orboni_PMS_Payments::SHOWN_FIELD).'" value="'.esc_attr(Orboni_PMS_Payments::shown_value($payment_id)).'" /></div>';
     }
 
     /**

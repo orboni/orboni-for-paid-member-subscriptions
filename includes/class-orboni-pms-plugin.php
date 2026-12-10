@@ -192,13 +192,20 @@ class Orboni_PMS_Plugin
         if ($secret !== '') {
             $api = new Orboni_PMS_Api($secret);
             [$result, $session] = Orboni_PMS_Payments::sync($payment_id, $id);
-            $left = $action === 'cancel' && $mine && $result === 'applied' && Orboni_PMS_Payments::belongs($payment_id, $session) && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid';
-            if ($left && ! (array_key_exists('payment', $session) && $session['payment'] === null)) {
+            $left = $action === 'cancel' && $mine && $result === 'applied';
+            if ($left && Orboni_PMS_Payments::picking($payment_id, $session)) {
                 // A coin chosen on it: the member may have sent the money from an exchange, not seen yet. Left open, so
-                // a transfer in time is never held for review.
-                self::say($payment_id, 'left_open');
-            } elseif ($left) {
-                // Left with nothing paid on it, no coin chosen: closed, so nothing arrives on it later.
+                // a transfer in time is never held for review; said once in the payment's log.
+                if (Orboni_PMS_Payments::spare($payment_id, $id)) {
+                    Orboni_PMS_Payments::note($payment_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The member went back from the Orboni payment page %s after choosing a coin on it, so it was left open: they may have sent the payment from an exchange. A payment that arrives on it still completes this payment.', 'orboni-for-paid-member-subscriptions'),
+                        $id
+                    ));
+                }
+                self::say($payment_id, 'left_open', self::back_to($payment_id, $session));
+            } elseif ($left && Orboni_PMS_Payments::is_untouched($payment_id, $session)) {
+                // Left with nothing paid on it, no coin chosen, within its time: closed, so nothing arrives on it later.
                 $closed = $api->expire_session($id);
                 if (is_wp_error($closed)) {
                     Orboni_PMS_Log::error(sprintf('Payment %d: the member went back, but session %s could not be closed: %s', $payment_id, $id, $closed->get_error_message()));
@@ -220,6 +227,14 @@ class Orboni_PMS_Plugin
                 $read = $api->get_session($id);
                 $result = is_wp_error($read) && Orboni_PMS_Checkout::not_found($read) ? 'gone' : $result;
                 $session = is_wp_error($read) ? null : $read;
+                if ($action === 'cancel' && $mine && Orboni_PMS_Payments::picking($payment_id, $session)) {
+                    self::say($payment_id, 'left_open', self::back_to($payment_id, $session));
+                }
+            }
+            if ($action === 'cancel' && $mine && is_array($session) && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+                && ! Orboni_PMS_Payments::picking($payment_id, $session) && ! Orboni_PMS_Payments::is_untouched($payment_id, $session)) {
+                // Gone back from a page still open past its time: neither cancelled nor kept for a coin.
+                self::say($payment_id, 'unfinished');
             }
         }
 
@@ -229,7 +244,8 @@ class Orboni_PMS_Plugin
         // A payment a newer one or a change replaced may still have been paid on a page left open: said the same way.
         $waits = in_array($state, ['open', 'expired', 'newer', 'replaced'], true);
         if ($waits && is_array($session) && Orboni_PMS_Checkout::money_moving($session)) {
-            self::say($payment_id, ($session['payment_status'] ?? '') === 'held' ? 'held' : 'moving');
+            // On its way only for a page that pays the payment as it is now; one paid in full that does not, "does not cover".
+            self::say($payment_id, Orboni_PMS_Checkout::arrived($payment_id, $session, 'moving'));
         } elseif ($state === 'open' && $action === 'return' && $mine && Orboni_PMS_Checkout::reusable($session) && (string) $session['id'] === $id) {
             // Still open: the page they came from, never another.
             Orboni_PMS_Checkout::redirect_to((string) $session['url']);
@@ -247,7 +263,12 @@ class Orboni_PMS_Plugin
     {
         $lock = Orboni_PMS_Payments::lock_name($payment_id);
         if (! Orboni_PMS_Lock::take($lock)) {
-            self::say($payment_id, 'checking');
+            // Another request records the payment now: its current page read only, to say what it shows.
+            $current = Orboni_PMS_Payments::meta($payment_id, Orboni_PMS_Payments::META_SESSION);
+            $key = $current !== '' ? Orboni_PMS_Settings::key_for_session($current) : '';
+            $session = $key !== '' ? (new Orboni_PMS_Api($key))->get_session($current) : null;
+            self::say($payment_id, is_array($session) && Orboni_PMS_Payments::belongs($payment_id, $session) && Orboni_PMS_Checkout::money_moving($session)
+                ? Orboni_PMS_Checkout::arrived($payment_id, $session, 'moving') : 'checking');
         } else {
             try {
                 // A new page counts toward the visitor's limit; the open one reused does not.
@@ -311,10 +332,26 @@ class Orboni_PMS_Plugin
         return $given !== '' && hash_equals(self::mine_token($payment_id), $given);
     }
 
-    /** A line for the box the next time it shows (the return page, loaded next), once. */
-    public static function say($payment_id, $what)
+    /** A line for the box the next time it shows (the return page, loaded next), once; `$link`, where its "Pay with crypto" goes instead. */
+    public static function say($payment_id, $what, $link = '')
     {
-        set_transient('orboni_pms_say_'.(int) $payment_id, (string) $what, self::SAY_SECONDS);
+        set_transient('orboni_pms_say_'.(int) $payment_id, (string) $what.($link !== '' ? '|'.$link : ''), self::SAY_SECONDS);
+    }
+
+    /**
+     * The way back to a page left open for the coin chosen on it: the
+     * payment's "Pay with crypto" link, which opens it again, when it is the
+     * payment's current page; the page itself when it is an older one.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public static function back_to($payment_id, array $session)
+    {
+        if ((string) ($session['id'] ?? '') !== Orboni_PMS_Payments::meta($payment_id, Orboni_PMS_Payments::META_SESSION) && is_string($session['url'] ?? null)) {
+            return (string) $session['url'];
+        }
+
+        return '';
     }
 
     public static function on_its_way()
@@ -383,6 +420,7 @@ class Orboni_PMS_Plugin
         if ($said !== '') {
             delete_transient('orboni_pms_say_'.(int) $payment_id);
         }
+        [$said, $link] = array_pad(explode('|', $said, 2), 2, '');
         $kind = (string) (Orboni_PMS_Payments::context($payment_id)['kind'] ?? 'new');
         $paid = [
             'new' => __('Your payment is complete, and your subscription is active. Thank you.', 'orboni-for-paid-member-subscriptions'),
@@ -397,12 +435,13 @@ class Orboni_PMS_Plugin
             'expired' => __('The payment page closed before a payment arrived. Your subscription waits for its payment: pay it again here.', 'orboni-for-paid-member-subscriptions'),
             'left' => __('The crypto payment was cancelled. Your subscription waits for its payment: pay it with crypto here, or choose another payment method from your account.', 'orboni-for-paid-member-subscriptions'),
             'left_open' => __('You left the payment page after choosing a coin, so it stays open until it expires: if you sent the payment, your subscription is updated by itself once the network confirms it. If not, you can finish paying here.', 'orboni-for-paid-member-subscriptions'),
+            'unfinished' => __('You left the payment page before paying. Your subscription waits for its payment: pay it with crypto here.', 'orboni-for-paid-member-subscriptions'),
             'failed' => __('This payment is no longer waiting. To pay for your subscription, go to your account.', 'orboni-for-paid-member-subscriptions'),
             'checking' => __('Your payment could not be checked just now. If you paid, your subscription is updated by itself once the payment is confirmed; you can close this page.', 'orboni-for-paid-member-subscriptions'),
         ];
         $what = $state;
         // A line for this view only: what the member just did, while the payment's own record says nothing more.
-        if ($said !== '' && (in_array($state, ['open', 'expired'], true) || (in_array($state, ['newer', 'replaced'], true) && in_array($said, ['moving', 'held', 'checking'], true)))) {
+        if ($said !== '' && (in_array($state, ['open', 'expired'], true) || (in_array($state, ['newer', 'replaced'], true) && in_array($said, ['moving', 'held', 'checking', 'settle'], true)))) {
             $what = $said;
         }
         $text = $texts[$what] ?? Orboni_PMS_Checkout::refusal($what, Orboni_PMS_Payments::currency($payment_id));
@@ -417,7 +456,7 @@ class Orboni_PMS_Plugin
         if ($payable || $account !== '') {
             $html .= '<p style="margin:12px 0 0;">';
             if ($payable) {
-                $html .= '<a class="orboni-pms-pay" href="'.esc_url(self::return_url($payment_id, 'pay')).'">'.esc_html__('Pay with crypto', 'orboni-for-paid-member-subscriptions').'</a>';
+                $html .= '<a class="orboni-pms-pay" href="'.esc_url($what === 'left_open' && $link !== '' ? $link : self::return_url($payment_id, 'pay')).'">'.esc_html__('Pay with crypto', 'orboni-for-paid-member-subscriptions').'</a>';
             }
             if ($account !== '') {
                 $html .= ($payable ? ' · ' : '').'<a class="orboni-pms-account" href="'.esc_url($account).'">'.esc_html__('Your account', 'orboni-for-paid-member-subscriptions').'</a>';
